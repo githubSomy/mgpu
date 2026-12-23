@@ -1,0 +1,10 @@
+dist/
+__pycache__/
+*.o
+*.dll
+*.so
+*.dylib
+*.exe
+*.pdb
+*.a
+*.lib

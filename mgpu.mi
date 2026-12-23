@@ -1,0 +1,659 @@
+module main
+
+// --- C FFI Bulk Memory Helpers ---
+@extern("memcpy") func copyF64FromAddr(dst array[f64], srcAddr i64, bytes i64) i64
+@extern("memcpy") func copyF64ToAddr(dstAddr i64, src array[f64], bytes i64) i64
+@extern("memcpy") func copyF32FromAddr(dst array[f32], srcAddr i64, bytes i64) i64
+@extern("memcpy") func copyF32ToAddr(dstAddr i64, src array[f32], bytes i64) i64
+@extern("memcpy") func copyI32FromAddr(dst array[i32], srcAddr i64, bytes i64) i64
+
+// --- Telemetry & Lifecycle State ---
+mut isInitialized i32 = 0
+mut isWarmedUp i32 = 0
+mut batchDepth i32 = 0
+mut totalDispatches i64 = 0
+mut totalElements i64 = 0
+mut totalCopyNs i64 = 0
+mut totalKernelNs i64 = 0
+mut lastElapsedNs i64 = 0
+mut lastCopyNs i64 = 0
+mut lastKernelNs i64 = 0
+mut lastKernelId i32 = 0
+mut lastStatus i32 = 0 // 0 = OK, -1 = INVALID_ARGS, -2 = EMPTY_ARRAY
+
+// ============================================================================
+// GPU KERNELS (F32 & F64)
+// ============================================================================
+
+@gpu func kSaxpyF32(i i64, xs array[f32], ys array[f32], alpha f32) {
+    ys[i] = alpha * xs[i] + ys[i]
+}
+
+@gpu func kSaxpyF64(i i64, xs array[f64], ys array[f64], alpha f64) {
+    ys[i] = alpha * xs[i] + ys[i]
+}
+
+@gpu func kNormalizeF32(i i64, xs array[f32], minVal f32, invRange f32) {
+    xs[i] = (xs[i] - minVal) * invRange
+}
+
+@gpu func kNormalizeF64(i i64, xs array[f64], minVal f64, invRange f64) {
+    xs[i] = (xs[i] - minVal) * invRange
+}
+
+@gpu func kMulF32(i i64, xs array[f32], ys array[f32], out array[f32]) {
+    out[i] = xs[i] * ys[i]
+}
+
+// 21-Opcode Programmable GPU Stack VM (F32 - 1 input)
+@gpu func kEvalVmF32(i i64, xs array[f32], ops array[i32], args array[i32], consts array[f32], numOps i32) {
+    mut s0 f32 = 0.0
+    mut s1 f32 = 0.0
+    mut s2 f32 = 0.0
+    mut s3 f32 = 0.0
+    mut sp i32 = 0
+    x := xs[i]
+
+    for pc in 0..numOps {
+        op := ops[pc]
+        if op == 1 {
+            if sp == 0 { s0 = x } else if sp == 1 { s1 = x } else if sp == 2 { s2 = x } else { s3 = x }
+            sp += 1
+        } else if op == 2 {
+            c := consts[args[pc]]
+            if sp == 0 { s0 = c } else if sp == 1 { s1 = c } else if sp == 2 { s2 = c } else { s3 = c }
+            sp += 1
+        } else if (op >= 3 and op <= 6) or op == 12 or op == 16 or op == 17 {
+            sp -= 1
+            b := if sp == 1 { s1 } else if sp == 2 { s2 } else if sp == 3 { s3 } else { s0 }
+            sp -= 1
+            a := if sp == 0 { s0 } else if sp == 1 { s1 } else if sp == 2 { s2 } else { s3 }
+            res := match op {
+                3 => a + b
+                4 => a - b
+                5 => a * b
+                6 => a / b
+                12 => f32(pow(a, b))
+                16 => if a < b { a } else { b }
+                17 => if a > b { a } else { b }
+                _ => a
+            }
+            if sp == 0 { s0 = res } else if sp == 1 { s1 = res } else if sp == 2 { s2 = res } else { s3 = res }
+            sp += 1
+        } else {
+            top := sp - 1
+            a := if top == 0 { s0 } else if top == 1 { s1 } else if top == 2 { s2 } else { s3 }
+            res := match op {
+                7 => sin(a)
+                8 => cos(a)
+                9 => f32(tanh(a))
+                10 => sqrt(a)
+                11 => fabs(a)
+                14 => exp(a)
+                15 => log(a)
+                18 => -a
+                19 => floor(a)
+                20 => ceil(a)
+                21 => f32(atan(a))
+                _ => a
+            }
+            if top == 0 { s0 = res } else if top == 1 { s1 = res } else if top == 2 { s2 = res } else { s3 = res }
+        }
+    }
+    xs[i] = s0
+}
+
+// 21-Opcode Programmable GPU Stack VM (F32 - 2 inputs)
+@gpu func kZipVmF32(i i64, xs array[f32], ys array[f32], out array[f32], ops array[i32], args array[i32], consts array[f32], numOps i32) {
+    mut s0 f32 = 0.0
+    mut s1 f32 = 0.0
+    mut s2 f32 = 0.0
+    mut s3 f32 = 0.0
+    mut sp i32 = 0
+    x := xs[i]
+    y := ys[i]
+
+    for pc in 0..numOps {
+        op := ops[pc]
+        if op == 1 {
+            if sp == 0 { s0 = x } else if sp == 1 { s1 = x } else if sp == 2 { s2 = x } else { s3 = x }
+            sp += 1
+        } else if op == 13 {
+            if sp == 0 { s0 = y } else if sp == 1 { s1 = y } else if sp == 2 { s2 = y } else { s3 = y }
+            sp += 1
+        } else if op == 2 {
+            c := consts[args[pc]]
+            if sp == 0 { s0 = c } else if sp == 1 { s1 = c } else if sp == 2 { s2 = c } else { s3 = c }
+            sp += 1
+        } else if (op >= 3 and op <= 6) or op == 12 or op == 16 or op == 17 {
+            sp -= 1
+            b := if sp == 1 { s1 } else if sp == 2 { s2 } else if sp == 3 { s3 } else { s0 }
+            sp -= 1
+            a := if sp == 0 { s0 } else if sp == 1 { s1 } else if sp == 2 { s2 } else { s3 }
+            res := match op {
+                3 => a + b
+                4 => a - b
+                5 => a * b
+                6 => a / b
+                12 => f32(pow(a, b))
+                16 => if a < b { a } else { b }
+                17 => if a > b { a } else { b }
+                _ => a
+            }
+            if sp == 0 { s0 = res } else if sp == 1 { s1 = res } else if sp == 2 { s2 = res } else { s3 = res }
+            sp += 1
+        } else {
+            top := sp - 1
+            a := if top == 0 { s0 } else if top == 1 { s1 } else if top == 2 { s2 } else { s3 }
+            res := match op {
+                7 => sin(a)
+                8 => cos(a)
+                9 => f32(tanh(a))
+                10 => sqrt(a)
+                11 => fabs(a)
+                14 => exp(a)
+                15 => log(a)
+                18 => -a
+                19 => floor(a)
+                20 => ceil(a)
+                21 => f32(atan(a))
+                _ => a
+            }
+            if top == 0 { s0 = res } else if top == 1 { s1 = res } else if top == 2 { s2 = res } else { s3 = res }
+        }
+    }
+    out[i] = s0
+}
+
+// 21-Opcode Programmable GPU Stack VM (F64 - 1 input)
+@gpu func kEvalVmF64(i i64, xs array[f64], ops array[i32], args array[i32], consts array[f64], numOps i32) {
+    mut s0 f64 = 0.0
+    mut s1 f64 = 0.0
+    mut s2 f64 = 0.0
+    mut s3 f64 = 0.0
+    mut sp i32 = 0
+    x := xs[i]
+
+    for pc in 0..numOps {
+        op := ops[pc]
+        if op == 1 {
+            if sp == 0 { s0 = x } else if sp == 1 { s1 = x } else if sp == 2 { s2 = x } else { s3 = x }
+            sp += 1
+        } else if op == 2 {
+            c := consts[args[pc]]
+            if sp == 0 { s0 = c } else if sp == 1 { s1 = c } else if sp == 2 { s2 = c } else { s3 = c }
+            sp += 1
+        } else if (op >= 3 and op <= 6) or op == 12 or op == 16 or op == 17 {
+            sp -= 1
+            b := if sp == 1 { s1 } else if sp == 2 { s2 } else if sp == 3 { s3 } else { s0 }
+            sp -= 1
+            a := if sp == 0 { s0 } else if sp == 1 { s1 } else if sp == 2 { s2 } else { s3 }
+            res := match op {
+                3 => a + b
+                4 => a - b
+                5 => a * b
+                6 => a / b
+                12 => pow(a, b)
+                16 => if a < b { a } else { b }
+                17 => if a > b { a } else { b }
+                _ => a
+            }
+            if sp == 0 { s0 = res } else if sp == 1 { s1 = res } else if sp == 2 { s2 = res } else { s3 = res }
+            sp += 1
+        } else {
+            top := sp - 1
+            a := if top == 0 { s0 } else if top == 1 { s1 } else if top == 2 { s2 } else { s3 }
+            res := match op {
+                7 => sin(a)
+                8 => cos(a)
+                9 => tanh(a)
+                10 => sqrt(a)
+                11 => fabs(a)
+                14 => exp(a)
+                15 => log(a)
+                18 => -a
+                19 => floor(a)
+                20 => ceil(a)
+                21 => atan(a)
+                _ => a
+            }
+            if top == 0 { s0 = res } else if top == 1 { s1 = res } else if top == 2 { s2 = res } else { s3 = res }
+        }
+    }
+    xs[i] = s0
+}
+
+// 21-Opcode Programmable GPU Stack VM (F64 - 2 inputs)
+@gpu func kZipVmF64(i i64, xs array[f64], ys array[f64], out array[f64], ops array[i32], args array[i32], consts array[f64], numOps i32) {
+    mut s0 f64 = 0.0
+    mut s1 f64 = 0.0
+    mut s2 f64 = 0.0
+    mut s3 f64 = 0.0
+    mut sp i32 = 0
+    x := xs[i]
+    y := ys[i]
+
+    for pc in 0..numOps {
+        op := ops[pc]
+        if op == 1 {
+            if sp == 0 { s0 = x } else if sp == 1 { s1 = x } else if sp == 2 { s2 = x } else { s3 = x }
+            sp += 1
+        } else if op == 13 {
+            if sp == 0 { s0 = y } else if sp == 1 { s1 = y } else if sp == 2 { s2 = y } else { s3 = y }
+            sp += 1
+        } else if op == 2 {
+            c := consts[args[pc]]
+            if sp == 0 { s0 = c } else if sp == 1 { s1 = c } else if sp == 2 { s2 = c } else { s3 = c }
+            sp += 1
+        } else if (op >= 3 and op <= 6) or op == 12 or op == 16 or op == 17 {
+            sp -= 1
+            b := if sp == 1 { s1 } else if sp == 2 { s2 } else if sp == 3 { s3 } else { s0 }
+            sp -= 1
+            a := if sp == 0 { s0 } else if sp == 1 { s1 } else if sp == 2 { s2 } else { s3 }
+            res := match op {
+                3 => a + b
+                4 => a - b
+                5 => a * b
+                6 => a / b
+                12 => pow(a, b)
+                16 => if a < b { a } else { b }
+                17 => if a > b { a } else { b }
+                _ => a
+            }
+            if sp == 0 { s0 = res } else if sp == 1 { s1 = res } else if sp == 2 { s2 = res } else { s3 = res }
+            sp += 1
+        } else {
+            top := sp - 1
+            a := if top == 0 { s0 } else if top == 1 { s1 } else if top == 2 { s2 } else { s3 }
+            res := match op {
+                7 => sin(a)
+                8 => cos(a)
+                9 => tanh(a)
+                10 => sqrt(a)
+                11 => fabs(a)
+                14 => exp(a)
+                15 => log(a)
+                18 => -a
+                19 => floor(a)
+                20 => ceil(a)
+                21 => atan(a)
+                _ => a
+            }
+            if top == 0 { s0 = res } else if top == 1 { s1 = res } else if top == 2 { s2 = res } else { s3 = res }
+        }
+    }
+    out[i] = s0
+}
+
+// ============================================================================
+// 1. LIFECYCLE & BATCH CONTROL
+// ============================================================================
+
+func MgpuInit() i32 {
+    isInitialized = 1
+    if gpuAvailable() { return 1 }
+    return 0
+}
+
+func MgpuWarmup() i64 {
+    t0 := clockNs()
+    n i64 = 16384
+    mut a32 array[f32] = array[f32](n, f32(1.0))
+    mut b32 array[f32] = array[f32](n, f32(2.0))
+    mut out32 array[f32] = array[f32](n, f32(0.0))
+    mut c32 array[f32] = [f32(0.0)]
+
+    mut a64 array[f64] = array[f64](n, 1.0)
+    mut b64 array[f64] = array[f64](n, 2.0)
+    mut out64 array[f64] = array[f64](n, 0.0)
+    mut c64 array[f64] = [0.0]
+
+    mut ops array[i32] = [1]
+    mut args array[i32] = [0]
+
+    kSaxpyF32(n, a32, b32, 2.0)
+    kNormalizeF32(n, a32, 0.0, 1.0)
+    kMulF32(n, a32, b32, out32)
+    kEvalVmF32(n, a32, ops, args, c32, 1)
+    kZipVmF32(n, a32, b32, out32, ops, args, c32, 1)
+
+    kSaxpyF64(n, a64, b64, 2.0)
+    kNormalizeF64(n, a64, 0.0, 1.0)
+    kEvalVmF64(n, a64, ops, args, c64, 1)
+    kZipVmF64(n, a64, b64, out64, ops, args, c64, 1)
+    _ := gpuSumF64(a64)
+    _ := gpuMinF64(a64)
+    _ := gpuMaxF64(a64)
+    _ := gpuDotF64(a64, b64)
+
+    isInitialized = 1
+    isWarmedUp = 1
+    return clockNs() - t0
+}
+
+func MgpuFinish() {
+    while batchDepth > 0 {
+        gpuEnd()
+        batchDepth -= 1
+    }
+    isInitialized = 0
+}
+
+func MgpuBegin() i32 {
+    gpuBegin()
+    batchDepth += 1
+    return batchDepth
+}
+
+func MgpuEnd() i32 {
+    if batchDepth > 0 {
+        gpuEnd()
+        batchDepth -= 1
+    }
+    return batchDepth
+}
+
+func MgpuResetStats() {
+    totalDispatches = 0
+    totalElements = 0
+    totalCopyNs = 0
+    totalKernelNs = 0
+    lastElapsedNs = 0
+    lastCopyNs = 0
+    lastKernelNs = 0
+    lastKernelId = 0
+    lastStatus = 0
+}
+
+func recordTelemetry(t0 i64, t1 i64, t2 i64, t3 i64, n i64, kid i32) i64 {
+    lastCopyNs = (t1 - t0) + (t3 - t2)
+    lastKernelNs = t2 - t1
+    lastElapsedNs = t3 - t0
+    totalCopyNs += lastCopyNs
+    totalKernelNs += lastKernelNs
+    totalDispatches += 1
+    totalElements += n
+    lastKernelId = kid
+    lastStatus = 0
+    return lastElapsedNs
+}
+
+// ============================================================================
+// 2A. F32 COMPUTE FUNCTIONS (Full Consumer GPU Throughput)
+// ============================================================================
+
+func MgpuSaxpyF32(xAddr i64, yAddr i64, n i64, alpha f32) i64 {
+    if n <= 0 { lastStatus = -2; return 0 }
+    t0 := clockNs()
+    mut xs array[f32] = array[f32](n)
+    mut ys array[f32] = array[f32](n)
+    copyF32FromAddr(xs, xAddr, n * 4)
+    copyF32FromAddr(ys, yAddr, n * 4)
+
+    t1 := clockNs()
+    kSaxpyF32(n, xs, ys, alpha)
+    t2 := clockNs()
+
+    copyF32ToAddr(yAddr, ys, n * 4)
+    t3 := clockNs()
+    return recordTelemetry(t0, t1, t2, t3, n, 110)
+}
+
+func MgpuNormalizeF32(inAddr i64, outAddr i64, n i64) i64 {
+    if n <= 0 { lastStatus = -2; return 0 }
+    t0 := clockNs()
+    mut buf array[f32] = array[f32](n)
+    copyF32FromAddr(buf, inAddr, n * 4)
+
+    t1 := clockNs()
+    mut lo f32 = buf[0]
+    mut hi f32 = buf[0]
+    for i in 1..n {
+        v := buf[i]
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    span := hi - lo
+    invRange f32 = if span > 0.0 { f32(1.0) / span } else { f32(0.0) }
+    kNormalizeF32(n, buf, lo, invRange)
+    t2 := clockNs()
+
+    copyF32ToAddr(outAddr, buf, n * 4)
+    t3 := clockNs()
+    return recordTelemetry(t0, t1, t2, t3, n, 111)
+}
+
+func MgpuExecVmF32(inAddr i64, outAddr i64, n i64, opsAddr i64, argsAddr i64, numOps i32, constsAddr i64, numConsts i32) i64 {
+    if n <= 0 or numOps <= 0 { lastStatus = -1; return 0 }
+    t0 := clockNs()
+    mut buf array[f32] = array[f32](n)
+    copyF32FromAddr(buf, inAddr, n * 4)
+
+    mut ops array[i32] = array[i32](numOps)
+    mut args array[i32] = array[i32](numOps)
+    copyI32FromAddr(ops, opsAddr, i64(numOps) * 4)
+    copyI32FromAddr(args, argsAddr, i64(numOps) * 4)
+
+    safeConsts := if numConsts > 0 { numConsts } else { 1 }
+    mut consts array[f32] = array[f32](safeConsts)
+    if numConsts > 0 { copyF32FromAddr(consts, constsAddr, i64(numConsts) * 4) }
+
+    t1 := clockNs()
+    kEvalVmF32(n, buf, ops, args, consts, numOps)
+    t2 := clockNs()
+
+    copyF32ToAddr(outAddr, buf, n * 4)
+    t3 := clockNs()
+    return recordTelemetry(t0, t1, t2, t3, n, 120)
+}
+
+func MgpuZipVmF32(xAddr i64, yAddr i64, outAddr i64, n i64, opsAddr i64, argsAddr i64, numOps i32, constsAddr i64, numConsts i32) i64 {
+    if n <= 0 or numOps <= 0 { lastStatus = -1; return 0 }
+    t0 := clockNs()
+    mut xs array[f32] = array[f32](n)
+    mut ys array[f32] = array[f32](n)
+    mut out array[f32] = array[f32](n)
+    copyF32FromAddr(xs, xAddr, n * 4)
+    copyF32FromAddr(ys, yAddr, n * 4)
+
+    mut ops array[i32] = array[i32](numOps)
+    mut args array[i32] = array[i32](numOps)
+    copyI32FromAddr(ops, opsAddr, i64(numOps) * 4)
+    copyI32FromAddr(args, argsAddr, i64(numOps) * 4)
+
+    safeConsts := if numConsts > 0 { numConsts } else { 1 }
+    mut consts array[f32] = array[f32](safeConsts)
+    if numConsts > 0 { copyF32FromAddr(consts, constsAddr, i64(numConsts) * 4) }
+
+    t1 := clockNs()
+    kZipVmF32(n, xs, ys, out, ops, args, consts, numOps)
+    t2 := clockNs()
+
+    copyF32ToAddr(outAddr, out, n * 4)
+    t3 := clockNs()
+    return recordTelemetry(t0, t1, t2, t3, n, 121)
+}
+
+func MgpuDotF32(xAddr i64, yAddr i64, n i64) f64 {
+    if n <= 0 { lastStatus = -2; return 0.0 }
+    t0 := clockNs()
+    mut xs array[f32] = array[f32](n)
+    mut ys array[f32] = array[f32](n)
+    mut prod array[f32] = array[f32](n)
+    copyF32FromAddr(xs, xAddr, n * 4)
+    copyF32FromAddr(ys, yAddr, n * 4)
+
+    t1 := clockNs()
+    kMulF32(n, xs, ys, prod)
+    mut acc f64 = 0.0
+    for i in 0..n { acc += f64(prod[i]) }
+    t2 := clockNs()
+
+    _ := recordTelemetry(t0, t1, t2, t2, n, 122)
+    return acc
+}
+
+// ============================================================================
+// 2B. F64 COMPUTE FUNCTIONS (High Precision)
+// ============================================================================
+
+func MgpuSaxpyF64(xAddr i64, yAddr i64, n i64, alpha f64) i64 {
+    if n <= 0 { lastStatus = -2; return 0 }
+    t0 := clockNs()
+    mut xs array[f64] = array[f64](n)
+    mut ys array[f64] = array[f64](n)
+    copyF64FromAddr(xs, xAddr, n * 8)
+    copyF64FromAddr(ys, yAddr, n * 8)
+
+    t1 := clockNs()
+    kSaxpyF64(n, xs, ys, alpha)
+    t2 := clockNs()
+
+    copyF64ToAddr(yAddr, ys, n * 8)
+    t3 := clockNs()
+    return recordTelemetry(t0, t1, t2, t3, n, 210)
+}
+
+func MgpuNormalizeF64(inAddr i64, outAddr i64, n i64) i64 {
+    if n <= 0 { lastStatus = -2; return 0 }
+    t0 := clockNs()
+    mut buf array[f64] = array[f64](n)
+    copyF64FromAddr(buf, inAddr, n * 8)
+
+    t1 := clockNs()
+    lo := gpuMinF64(buf)
+    hi := gpuMaxF64(buf)
+    span := hi - lo
+    invRange := if span > 0.0 { 1.0 / span } else { 0.0 }
+    kNormalizeF64(n, buf, lo, invRange)
+    t2 := clockNs()
+
+    copyF64ToAddr(outAddr, buf, n * 8)
+    t3 := clockNs()
+    return recordTelemetry(t0, t1, t2, t3, n, 211)
+}
+
+func MgpuExecVmF64(inAddr i64, outAddr i64, n i64, opsAddr i64, argsAddr i64, numOps i32, constsAddr i64, numConsts i32) i64 {
+    if n <= 0 or numOps <= 0 { lastStatus = -1; return 0 }
+    t0 := clockNs()
+    mut buf array[f64] = array[f64](n)
+    copyF64FromAddr(buf, inAddr, n * 8)
+
+    mut ops array[i32] = array[i32](numOps)
+    mut args array[i32] = array[i32](numOps)
+    copyI32FromAddr(ops, opsAddr, i64(numOps) * 4)
+    copyI32FromAddr(args, argsAddr, i64(numOps) * 4)
+
+    safeConsts := if numConsts > 0 { numConsts } else { 1 }
+    mut consts array[f64] = array[f64](safeConsts)
+    if numConsts > 0 { copyF64FromAddr(consts, constsAddr, i64(numConsts) * 8) }
+
+    t1 := clockNs()
+    kEvalVmF64(n, buf, ops, args, consts, numOps)
+    t2 := clockNs()
+
+    copyF64ToAddr(outAddr, buf, n * 8)
+    t3 := clockNs()
+    return recordTelemetry(t0, t1, t2, t3, n, 220)
+}
+
+func MgpuZipVmF64(xAddr i64, yAddr i64, outAddr i64, n i64, opsAddr i64, argsAddr i64, numOps i32, constsAddr i64, numConsts i32) i64 {
+    if n <= 0 or numOps <= 0 { lastStatus = -1; return 0 }
+    t0 := clockNs()
+    mut xs array[f64] = array[f64](n)
+    mut ys array[f64] = array[f64](n)
+    mut out array[f64] = array[f64](n)
+    copyF64FromAddr(xs, xAddr, n * 8)
+    copyF64FromAddr(ys, yAddr, n * 8)
+
+    mut ops array[i32] = array[i32](numOps)
+    mut args array[i32] = array[i32](numOps)
+    copyI32FromAddr(ops, opsAddr, i64(numOps) * 4)
+    copyI32FromAddr(args, argsAddr, i64(numOps) * 4)
+
+    safeConsts := if numConsts > 0 { numConsts } else { 1 }
+    mut consts array[f64] = array[f64](safeConsts)
+    if numConsts > 0 { copyF64FromAddr(consts, constsAddr, i64(numConsts) * 8) }
+
+    t1 := clockNs()
+    kZipVmF64(n, xs, ys, out, ops, args, consts, numOps)
+    t2 := clockNs()
+
+    copyF64ToAddr(outAddr, out, n * 8)
+    t3 := clockNs()
+    return recordTelemetry(t0, t1, t2, t3, n, 221)
+}
+
+func MgpuReduceF64(inAddr i64, n i64, mode i32) f64 {
+    if n <= 0 { lastStatus = -2; return 0.0 }
+    t0 := clockNs()
+    mut buf array[f64] = array[f64](n)
+    copyF64FromAddr(buf, inAddr, n * 8)
+
+    t1 := clockNs()
+    res := match mode {
+        1 => gpuSumF64(buf)
+        2 => gpuMinF64(buf)
+        3 => gpuMaxF64(buf)
+        _ => 0.0
+    }
+    t2 := clockNs()
+    _ := recordTelemetry(t0, t1, t2, t2, n, 230 + mode)
+    return res
+}
+
+func MgpuDotF64(xAddr i64, yAddr i64, n i64) f64 {
+    if n <= 0 { lastStatus = -2; return 0.0 }
+    t0 := clockNs()
+    mut xs array[f64] = array[f64](n)
+    mut ys array[f64] = array[f64](n)
+    copyF64FromAddr(xs, xAddr, n * 8)
+    copyF64FromAddr(ys, yAddr, n * 8)
+
+    t1 := clockNs()
+    res := gpuDotF64(xs, ys)
+    t2 := clockNs()
+    _ := recordTelemetry(t0, t1, t2, t2, n, 234)
+    return res
+}
+
+func MgpuMatMulF64(aAddr i64, bAddr i64, outAddr i64, n i32, m i32, p i32) i64 {
+    if n <= 0 or m <= 0 or p <= 0 { lastStatus = -1; return 0 }
+    t0 := clockNs()
+    sizeA := i64(n) * i64(m)
+    sizeB := i64(m) * i64(p)
+    sizeOut := i64(n) * i64(p)
+
+    mut a array[f64] = array[f64](sizeA)
+    mut b array[f64] = array[f64](sizeB)
+    copyF64FromAddr(a, aAddr, sizeA * 8)
+    copyF64FromAddr(b, bAddr, sizeB * 8)
+
+    t1 := clockNs()
+    res := parallelMatMulF64(a, b, n, m, p)
+    t2 := clockNs()
+
+    copyF64ToAddr(outAddr, res, sizeOut * 8)
+    t3 := clockNs()
+    return recordTelemetry(t0, t1, t2, t3, sizeOut, 300)
+}
+
+// ============================================================================
+// 3. TELEMETRY & DIAGNOSTIC GETTERS
+// ============================================================================
+
+func MgpuHasGpu() i32 { if gpuAvailable() { return 1 } return 0 }
+func MgpuIsInitialized() i32 { return isInitialized }
+func MgpuIsWarmedUp() i32 { return isWarmedUp }
+func MgpuBatchDepth() i32 { return batchDepth }
+func MgpuLastStatus() i32 { return lastStatus }
+func MgpuLastKernelId() i32 { return lastKernelId }
+func MgpuLastElapsedNs() i64 { return lastElapsedNs }
+func MgpuLastCopyNs() i64 { return lastCopyNs }
+func MgpuLastKernelNs() i64 { return lastKernelNs }
+func MgpuTotalDispatches() i64 { return totalDispatches }
+func MgpuTotalElements() i64 { return totalElements }
+func MgpuTotalCopyNs() i64 { return totalCopyNs }
+func MgpuTotalKernelNs() i64 { return totalKernelNs }
+
+func main() {}
