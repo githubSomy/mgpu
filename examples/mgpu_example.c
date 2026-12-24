@@ -1,9 +1,26 @@
+// mgpu 0.2.0 C tour. Run with --bench to time 100 steps on 4M floats.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <math.h>
 #include <time.h>
-#include "../wrappers/mgpu.h"
+#include "mgpu.h"
+
+#define CHECK(call) do { long long rc_ = (long long)(call); \
+    if (rc_ < 0) { fprintf(stderr, "mgpu error %lld at line %d\n", rc_, __LINE__); exit(1); } } while (0)
+
+// u + 0.25 * (u[-1] + u[+1] - 2u), written in postfix
+static const int32_t ops[]  = {MGPU_PUSH_X, MGPU_NEIGHBOR, MGPU_NEIGHBOR, MGPU_ADD, MGPU_PUSH_X,
+                               MGPU_PUSH_CONST, MGPU_MUL, MGPU_SUB, MGPU_PUSH_CONST, MGPU_MUL, MGPU_ADD};
+static const int32_t args[] = {0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0};
+static const int32_t lens[] = {11};
+static const double consts[] = {2.0, 0.25};
+static const int32_t offs[] = {0, 0, 0, 0, -1,   0, 0, 0, 0, 1};
+
+static int32_t heat(int64_t buf, int64_t n, int32_t steps, double tol) {
+    int64_t dims[4] = {1, 1, 1, n};
+    return mi_MgpuIterate(&buf, 1, NULL, 0, ops, args, lens, 1, consts, 2, offs, 2,
+                          dims, MGPU_WRAP, steps, tol, 10);
+}
 
 static double now_ms(void) {
     struct timespec ts;
@@ -11,79 +28,40 @@ static double now_ms(void) {
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 }
 
-static void run_demo(void) {
-    int32_t has_gpu = mi_MgpuInit();
-    int64_t warmup_ns = mi_MgpuWarmup();
-    printf("[mgpu] Hardware OpenCL GPU: %d (warmup: %.2f ms)\n", has_gpu, warmup_ns / 1e6);
-
-    float x[] = {1.0f, 4.0f, 9.0f, 16.0f};
-    float y[] = {2.0f, 2.0f, 3.0f, 4.0f};
-    float out[4] = {0};
-
-    // Pass custom bytecode to GPU: sqrt(x) * 10.0 + 1.0
-    int32_t ops[]  = {1, 10, 2, 5, 2, 3}; // PUSH_X, SQRT, PUSH_CONST(10), MUL, PUSH_CONST(1), ADD
-    int32_t args[] = {0,  0, 0, 0, 1, 0};
-    float consts[] = {10.0f, 1.0f};
-
-    mi_MgpuExecVmF32(
-        (int64_t)(uintptr_t)x, (int64_t)(uintptr_t)out, 4,
-        (int64_t)(uintptr_t)ops, (int64_t)(uintptr_t)args, 6,
-        (int64_t)(uintptr_t)consts, 2
-    );
-
-    printf("map(sqrt*10 + 1): [%.1f, %.1f, %.1f, %.1f]\n", out[0], out[1], out[2], out[3]);
-
-    // Built-in SAXPY: y = 2.0 * x + y
-    mi_MgpuSaxpyF32((int64_t)(uintptr_t)x, (int64_t)(uintptr_t)y, 4, 2.0f);
-    printf("saxpy(2*x + y):   [%.1f, %.1f, %.1f, %.1f]\n", y[0], y[1], y[2], y[3]);
-
-    // Telemetry
-    printf("Telemetry -> dispatches: %lld | total elements: %lld\n",
-           (long long)mi_MgpuTotalDispatches(), (long long)mi_MgpuTotalElements());
-
-    mi_MgpuFinish();
-}
-
-static void run_benchmark(void) {
-    const int64_t N = 4000000;
-    float *x = (float*)malloc(N * sizeof(float));
-    float *out_cpu = (float*)malloc(N * sizeof(float));
-    float *out_gpu = (float*)malloc(N * sizeof(float));
-    for (int64_t i = 0; i < N; i++) x[i] = (float)(i % 100) + 1.0f;
-
-    double t0 = now_ms();
-    for (int64_t i = 0; i < N; i++) {
-        out_cpu[i] = sinf(x[i]) * 2.5f + sqrtf(fabsf(x[i])) - tanhf(x[i]);
-    }
-    double cpu_ms = now_ms() - t0;
-
-    mi_MgpuInit();
-    mi_MgpuWarmup();
-
-    int32_t ops[]  = {1, 7, 2, 5, 1, 11, 10, 3, 1, 9, 4};
-    int32_t args[] = {0, 0, 0, 0, 0, 0,  0,  0, 0, 0, 0};
-    float consts[] = {2.5f};
-
-    double t1 = now_ms();
-    mi_MgpuExecVmF32(
-        (int64_t)(uintptr_t)x, (int64_t)(uintptr_t)out_gpu, N,
-        (int64_t)(uintptr_t)ops, (int64_t)(uintptr_t)args, 11,
-        (int64_t)(uintptr_t)consts, 1
-    );
-    double gpu_ms = now_ms() - t1;
-
-    printf("\n--- Benchmark (%lld items) ---\n", (long long)N);
-    printf("Without mgpu (C -O3 F32): %.3f ms\n", cpu_ms);
-    printf("With    mgpu (GPU   F32): %.3f ms (kernel: %.3f ms)\n", gpu_ms, mi_MgpuLastKernelNs() / 1e6);
-
-    mi_MgpuFinish();
-    free(x); free(out_cpu); free(out_gpu);
-}
-
 int main(int argc, char **argv) {
-    run_demo();
+    mi_MgpuInit();
+    printf("device: %s\n", mi_MgpuDeviceName());
+
+    float u[8] = {0, 0, 0, 0, 100, 0, 0, 0};
+    int64_t buf = mi_MgpuAlloc(8, sizeof(float));
+    CHECK(buf);
+    CHECK(mi_MgpuWrite(buf, u));
+    int32_t done = heat(buf, 8, 1000, 1e-3);
+    CHECK(done);
+    CHECK(mi_MgpuRead(buf, u));
+    double total = 0;
+    CHECK(mi_MgpuBufReduce(buf, buf, MGPU_SUM, &total));
+    printf("heat: %d steps, u[0]=%.2f u[4]=%.2f, sum=%.2f\n", done, u[0], u[4], total);
+    CHECK(mi_MgpuFree(buf));
+
+    // Classic calls work as before: y = 2x + y
+    float x[] = {1, 4, 9, 16}, y[] = {2, 2, 3, 4};
+    mi_MgpuSaxpyF32((int64_t)(uintptr_t)x, (int64_t)(uintptr_t)y, 4, 2.0f);
+    printf("saxpy: [%.1f, %.1f, %.1f, %.1f]\n", y[0], y[1], y[2], y[3]);
+
     if (argc > 1 && strcmp(argv[1], "--bench") == 0) {
-        run_benchmark();
+        int64_t n = 4000000;
+        float *data = calloc((size_t)n, sizeof(float));
+        int64_t big = mi_MgpuAlloc(n, sizeof(float));
+        CHECK(big);
+        CHECK(mi_MgpuWrite(big, data));
+        double t = now_ms();
+        CHECK(heat(big, n, 100, -1.0));
+        CHECK(mi_MgpuRead(big, data));
+        printf("bench: 100 steps on %lld floats: %.1f ms\n", (long long)n, now_ms() - t);
+        CHECK(mi_MgpuFree(big));
+        free(data);
     }
+    mi_MgpuFinish();
     return 0;
 }

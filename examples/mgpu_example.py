@@ -1,64 +1,68 @@
-import math
+"""mgpu 0.2.0 Python tour.  Run with --bench for a NumPy comparison."""
 import sys
 import time
 from pathlib import Path
+
 import numpy as np
 
-# Allow importing mgpu from ../wrappers
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "wrappers"))
 from mgpu import Mgpu
 
-def run_demo():
-    # 1. Explicit lifecycle: you decide when to init & warmup
-    gpu = Mgpu(allow_integrated=True, verbose=False)
-    has_hw_gpu = gpu.init()
-    warmup_ms = gpu.warmup()
-    print(f"[mgpu] Hardware OpenCL GPU: {has_hw_gpu} (warmup: {warmup_ms} ms)")
 
-    # 2. Pass custom Python functions directly to the GPU (F32 for speed, F64 for precision)
-    x = np.array([1.0, 4.0, 9.0, 16.0], dtype=np.float32)
-    y = np.array([2.0, 2.0, 3.0, 4.0], dtype=np.float32)
+def demo(gpu):
+    x = np.array([1, 4, 9, 16], dtype=np.float32)
+    y = np.array([2, 2, 3, 4], dtype=np.float32)
 
-    mapped = gpu.map(x, lambda a: sqrt(a) * 10.0 + 1.0)
-    dist = gpu.zip_with(x, y, lambda a, b: sqrt(a * a + b * b))
-    normed = gpu.normalize(x)
-    dot_val = gpu.dot(x, y)
+    # Lambdas become GPU kernels. sqrt, sin, where, ... need no import inside them.
+    print("map:      ", gpu.map(x, lambda a: sqrt(a) * 10 + 1))
+    print("zip_with: ", gpu.zip_with(x, y, lambda a, b: sqrt(a * a + b * b)))
+    print("where:    ", gpu.map(x, lambda a: where(a > 5, a, 0.0)))
+    print("dot, sum: ", gpu.dot(x, y), gpu.sum(x))
 
-    print("Input x:          ", x)
-    print("map(sqrt*10 + 1): ", mapped)
-    print("zip_with(hypot):  ", dist)
-    print("normalize(0..1):  ", normed)
-    print("dot(x, y):        ", dot_val)
+    # Stencil with early stop: heat spreading around a ring
+    u = np.zeros(8, np.float32)
+    u[4] = 100
+    u = gpu.stencil(u, lambda a: a + 0.25 * (a[-1] + a[1] - 2 * a),
+                    steps=1000, boundary="wrap", tol=1e-3)
+    print(f"heat:      {u.round(2)} after {gpu.last_steps} steps")
 
-    # 3. Inspect live telemetry at any point
-    print("Telemetry:        ", gpu.stats())
-    gpu.finish()
+    # Two fields updated together
+    pos, vel = np.array([1.0, 2.0], np.float32), np.zeros(2, np.float32)
+    pos, vel = gpu.iterate((pos, vel), lambda p, v: (p + 0.1 * v, v - 0.1 * p), steps=10)
+    print("fields:   ", pos, vel)
 
-def run_benchmark():
-    N = 4_000_000
-    data = [float(i % 100) + 1.0 for i in range(N)]
-    np_f32 = np.array(data, dtype=np.float32)
+    # Buffers stay on the device between calls
+    with gpu.upload(x) as data, gpu.upload(y) as add:
+        for _ in range(3):
+            gpu.iterate(data, lambda a, b: a + b, y=add)
+        print("buffer:   ", data.read(), "max =", gpu.max(data))
 
-    t0 = time.perf_counter()
-    py_out = [math.sin(v) * 2.5 + math.sqrt(abs(v)) - math.tanh(v) for v in data]
-    py_ms = (time.perf_counter() - t0) * 1000
 
-    gpu = Mgpu(allow_integrated=True)
-    gpu.init()
-    gpu.warmup()
+def bench(gpu):
+    u = np.random.random((45, 45, 45, 45)).astype(np.float32)
+    steps = 20
 
-    t1 = time.perf_counter()
-    gpu_out = gpu.map(np_f32, lambda v: sin(v) * 2.5 + sqrt(abs(v)) - tanh(v))
-    gpu_ms = (time.perf_counter() - t1) * 1000
+    def with_numpy():
+        w = u
+        for _ in range(steps):
+            w = w * np.float32(0.99) + np.sin(w) * np.float32(0.01)
+        return w
 
-    assert np.allclose(py_out[:1000], gpu_out[:1000], rtol=1e-4)
-    print(f"\n--- Benchmark ({N:,} items) ---")
-    print(f"Without mgpu (Pure Python): {py_ms:.2f} ms")
-    print(f"With    mgpu (F32 GPU):     {gpu_ms:.2f} ms ({py_ms / gpu_ms:.1f}x faster)")
-    print("Stats:", gpu.stats())
-    gpu.finish()
+    def with_mgpu():
+        return gpu.iterate(u, lambda a: a * 0.99 + sin(a) * 0.01, steps=steps)
+
+    with_mgpu()  # compile once before timing
+    for name, fn in (("NumPy", with_numpy), ("mgpu", with_mgpu)):
+        t = time.perf_counter()
+        fn()
+        print(f"{name:6s}{time.perf_counter() - t:.3f} s")
+
 
 if __name__ == "__main__":
-    run_demo()
+    gpu = Mgpu()
+    gpu.init()
+    print("device:   ", gpu.device)
+    demo(gpu)
     if "--bench" in sys.argv:
-        run_benchmark()
+        bench(gpu)
+    gpu.finish()
