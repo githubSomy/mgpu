@@ -1,4 +1,4 @@
-# mgpu (MiraiGPU) 0.2.0
+# mgpu (MiraiGPU) 0.3.0
 
 GPU compute through OpenCL for Python, C, C++, Rust, Go and Bun, built with [Mirai](https://mirailang.vercel.app/) and a small C engine. Falls back to the CPU when there is no GPU.
 
@@ -18,40 +18,35 @@ Download the Windows x64 release. No Mirai or LLVM is needed; GPU use needs your
 
 ## Python
 
-Put `mgpu.py` and `mgpu.dll` next to your script.
+Put `mgpu.py` and `mgpu.dll` next to your script. The full list of functions is in [docs/API.md](docs/API.md).
 
 ```python
 import numpy as np
 from mgpu import Mgpu
 
 gpu = Mgpu()
-x = np.arange(1_000_000, dtype=np.float32)
+a = gpu.array(np.random.rand(1000, 1000).astype(np.float32))
 
-y = gpu.map(x, lambda a: sqrt(a) * 10 + 1)
-z = gpu.zip_with(x, y, lambda a, b: where(a > b, a, b))
-print(gpu.device, gpu.sum(z))
+b = np.sqrt(a * a + 1) / 2        # nothing has run yet
+print(b.mean(), b.max(axis=0))    # runs as one kernel, then reduces
+c = (a @ a.T)[:10, :10]
+a[a > 0.9] = 0
+result = c.numpy()                # copy back to NumPy
 ```
 
-**Many steps.** Use `iterate` instead of calling `map` in a loop, so data is copied only once.
+**Simulations and stencils.** `iterate` runs many steps without copying data back each time.
 
 ```python
 u = gpu.stencil(u, lambda a: a + 0.1*(a[-1,0] + a[1,0] + a[0,-1] + a[0,1] - 4*a),
                 steps=1000, boundary="clamp", tol=1e-5)
-print(gpu.last_steps)          # steps actually run
-
 u, v = gpu.iterate((u, v), lambda u, v: (u + 0.1*v, v - 0.1*u), steps=50)
 ```
 
-**Data that stays on the device.**
+**One-off calls** take and return NumPy arrays: `gpu.map`, `zip_with`, `matmul`, `fft`, `sort`, `histogram`, `convolve` and more.
 
-```python
-with gpu.upload(x) as data, gpu.upload(force) as f:
-    gpu.iterate(data, lambda a, s: a + s, y=f, steps=10)   # updates data in place
-    print(gpu.max(data))
-    result = data.read()
-```
+**Linear equations:** `gpu.solve(a, b)`, `gpu.inv(a)`, `gpu.det(a)`.
 
-Inside expressions: `+ - * / **`, comparisons, `&`, `|`, `where`, `min`, `max`, `abs`, `pow`, `sqrt`, `exp`, `log`, `sin`, `cos`, `tanh`, `atan`, `floor`, `ceil`, `coord(axis)`, and neighbour access such as `a[-1]` or `a[0,1]`. Python `if`, `and`, `or` cannot be used.
+**Cookbook.** `python examples/cookbook.py` runs game of life, a Mandelbrot set, image filters, linear regression, a small neural network, k-means and an equation solver.
 
 ## C, C++, Rust, Go, Bun
 
@@ -92,7 +87,7 @@ Keep `mgpu.dll` next to the program or on `PATH`. Add `--bench` to any example f
 
 ## Building and releasing
 
-Requires Mirai 0.5.2 and Clang/LLVM on `PATH`.
+Requires Mirai 0.5.4 and Clang/LLVM on `PATH`.
 
 ```bash
 python build.py
@@ -101,4 +96,4 @@ python tests/bench.py
 python package_release.py     # Windows: collects the five release files
 ```
 
-`mgpu.mi` holds the Mirai kernels, `mgpu_engine.c` the buffers and compiled kernels, and `mgpu_trim.c` a workaround for a Mirai 0.5.2 memory leak (recheck it when upgrading Mirai).
+`mgpu.mi` holds the Mirai kernels and `mgpu_engine.c` the buffers, compiled kernels and N-D operations.
