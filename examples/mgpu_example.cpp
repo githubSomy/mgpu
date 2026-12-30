@@ -1,4 +1,4 @@
-// mgpu 0.2.0 C++ tour. Run with --bench to time 100 steps on 4M floats.
+// mgpu 0.3.0 C++ tour. Run with --bench to time 100 steps on 4M floats.
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>

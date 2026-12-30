@@ -1,4 +1,4 @@
-// mgpu 0.2.0 Bun tour. Run with --bench to time 100 steps on 4M floats.
+// mgpu 0.3.0 Bun tour. Run with --bench to time 100 steps on 4M floats.
 import { dlopen, FFIType as T, ptr, CString } from "bun:ffi";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";

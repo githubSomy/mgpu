@@ -1,4 +1,4 @@
-"""mgpu 0.2.0 Python tour.  Run with --bench for a NumPy comparison."""
+"""mgpu 0.3.0 Python tour.  Run with --bench for a NumPy comparison."""
 import sys
 import time
 from pathlib import Path

@@ -1,4 +1,4 @@
-// mgpu 0.2.0 Go tour. Run with --bench to time 100 steps on 4M floats.
+// mgpu 0.3.0 Go tour. Run with --bench to time 100 steps on 4M floats.
 package main
 
 /*

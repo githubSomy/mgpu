@@ -1,4 +1,4 @@
-// mgpu 0.2.0 Rust tour. Run with --bench to time 100 steps on 4M floats.
+// mgpu 0.3.0 Rust tour. Run with --bench to time 100 steps on 4M floats.
 use std::ffi::{c_char, c_void, CStr};
 use std::time::Instant;
 
