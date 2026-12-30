@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-// mgpu 0.2.0
+// mgpu 0.3.0
 
 // Opcodes for VM / engine programs (postfix order).
 enum {
@@ -80,7 +80,7 @@ int32_t mi_MgpuRunF64(
 );
 int64_t mi_MgpuMatMulF32(int64_t a_addr, int64_t b_addr, int64_t out_addr, int32_t n, int32_t m, int32_t p);
 
-// Persistent buffers and compiled kernels (0.2). Negative return = error status:
+// Persistent buffers and compiled kernels. Negative return = error status:
 // -1 arguments, -4 bad program, -5 bad handle, -6 device error, -7 out of memory.
 // Free buffers yourself (mi_MgpuFinish does not). Not thread-safe.
 int64_t mi_MgpuAlloc(int64_t n, int32_t elem_size /* 4 or 8 */);
@@ -100,6 +100,37 @@ int32_t mi_MgpuIterate(const int64_t *states, int32_t nstate, const int64_t *aux
     const int64_t *dims /* [4] */, int32_t boundary, int32_t steps,
     double tol /* < 0: no early stop */, int32_t check_every);
 int32_t mi_MgpuBufReduce(int64_t handle, int64_t handle2, int32_t mode /* 1 sum, 2 min, 3 max, 4 dot */, double *out);
+
+// Array operations. Axis operations view the array as [outer][len][inner].
+int32_t mi_MgpuAxisReduce(int64_t src, int64_t dst /* outer*inner */, int64_t len, int64_t inner,
+    int32_t mode /* 1 sum, 2 min, 3 max, 5 argmin, 6 argmax */);
+int32_t mi_MgpuCumsum(int64_t src, int64_t dst, int64_t len, int64_t inner);
+int32_t mi_MgpuSort(int64_t handle);                      // ascending, in place, no NaNs
+int32_t mi_MgpuRandom(int64_t handle, uint64_t seed);     // uniform [0,1)
+int32_t mi_MgpuTake(int64_t table, int64_t index, int64_t dst); // dst[i] = table[index[i]]
+
+int32_t mi_MgpuHistogram(int64_t handle, int32_t bins, double lo, double hi, int32_t *counts);
+
+// N-D matrices and signals
+int32_t mi_MgpuIterateND(const int64_t *states, int32_t nstate, const int64_t *aux, int32_t naux,
+    const int32_t *ops, const int32_t *args, const int32_t *lens, int32_t nstages,
+    const double *consts, int32_t nconsts, const int32_t *offs /* 9 per neighbour */, int32_t noffs,
+    const int64_t *dims /* [8] */, int32_t boundary, int32_t steps, double tol, int32_t check_every);
+int32_t mi_MgpuMatMul(int64_t a, int64_t b, int64_t c, int64_t batch, int64_t n, int64_t m, int64_t p);
+int32_t mi_MgpuPermute(int64_t src, int64_t dst, int32_t ndim, const int64_t *shape, const int32_t *perm);
+int32_t mi_MgpuFFT(int64_t re, int64_t im, int64_t n, int32_t inverse); // n = 2^k; inverse is unscaled
+
+// Slicing and joining. scatter 0: dst = src[region]; 1: dst[region] = src.
+int32_t mi_MgpuStrided(int64_t src, int64_t dst, int32_t ndim, const int64_t *count, const int64_t *stride,
+    int64_t offset, int32_t scatter);
+
+// Gather (scatter 0: dst[i] = src[index[i]]) or scatter (1: dst[index[i]] = src[i]).
+int32_t mi_MgpuGather(int64_t src, int64_t dst, const int64_t *index, int64_t count, int32_t scatter);
+
+// Linear equations: a holds [n][w] = [A | B]; columns n..w become the solutions.
+// Returns -8 if singular (pivot <= tiny).
+int32_t mi_MgpuSolve(int64_t a, int64_t n, double tiny, double *det);
+void mi_MgpuReleaseCache(void); // give cached device memory back to the driver
 
 // 3. Telemetry & Diagnostics (counts the classic calls above, not engine calls)
 int32_t mi_MgpuHasGpu(void);
